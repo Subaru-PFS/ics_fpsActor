@@ -2421,13 +2421,7 @@ class FpsCmd(object):
 
         # Here we start to deal with target table
         cmd.inform(f'text="Handling the cobra target table."')
-        self.cc.trajectoryMode = True
-        traj, moves = eng.createTrajectory(commandedIdx, commandedThetas, commandedPhis,
-                                           tries=iteration, twoSteps=True, threshold=fastThreshold, timeStep=500)
-        moves[:, 2]['position'] = commandedTargets
-
         cmd.inform(f'text="Reset the current angles for cobra arms."')
-        self.cc.trajectoryMode = False
         thetaHome = targetValidation.thetaRange(self.cc.calibModel)
 
         if goHome:
