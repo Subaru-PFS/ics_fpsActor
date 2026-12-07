@@ -21,6 +21,7 @@ from ics.cobraCharmer import pfi as pfiControl
 from ics.cobraCharmer.cobraCoach import calculation
 from ics.cobraCharmer.cobraCoach import cobraCoach
 from ics.cobraCharmer.cobraCoach import engineer as eng
+from ics.cobraCharmer.cobraCoach import movePlanner
 from ics.fpsActor import fpsFunction as fpstool
 from ics.fpsActor import fpsState
 from ics.fpsActor import najaVenator
@@ -44,6 +45,7 @@ reload(calculation)
 reload(pfiControl)
 reload(cobraCoach)
 reload(najaVenator)
+reload(movePlanner)  # before eng, so both use the same SecondStepPlan class
 reload(eng)
 
 reload(pfsConfigUtils)
@@ -103,7 +105,7 @@ class FpsCmd(object):
             ('setCobraMode', '@(phi|theta|normal)', self.setCobraMode),
             ('setGeometry', '@(phi|theta) <runDir>', self.setGeometry),
             ('moveToPfsDesign',
-             '<designId> [@twoStepsOff] [@shortExpOff] [@goHome] [@noTweak] [@skipFiducialInterferenceCheck] [@allowMaskedCobras] [@noBlindMove] [@aimLanding] [<visit>] [<expTime>] [<iteration>] [<tolerance>] [<maskFile>] [<targetMaskFile>] [<dotTarget>] [<dotLanding>] [<dotCalib>]',
+             '<designId> [@twoStepsOff] [@planOff] [@shortExpOff] [@goHome] [@noTweak] [@skipFiducialInterferenceCheck] [@allowMaskedCobras] [@noBlindMove] [@aimLanding] [<visit>] [<expTime>] [<iteration>] [<tolerance>] [<maskFile>] [<targetMaskFile>] [<dotTarget>] [<dotLanding>] [<dotCalib>]',
              self.moveToPfsDesign),
             ('dotConfig', '[<dotLanding>] [<dotTarget>] [<dotLandingAim>] [@reset]', self.dotConfig),
             ('measureBlindMove', '', self.measureBlindMove),
@@ -2254,6 +2256,8 @@ class FpsCmd(object):
 
         shortExp = 'shortExpOff' not in cmdKeys
         twoSteps = 'twoStepsOff' not in cmdKeys
+        # Plan the two-step second move against neighbour collisions (movePlanner).
+        planSecondStep = 'planOff' not in cmdKeys
         goHome = 'goHome' in cmdKeys
         doTweak = 'noTweak' not in cmdKeys
         skipFiducialInterferenceCheck = 'skipFiducialInterferenceCheck' in cmdKeys
@@ -2262,7 +2266,8 @@ class FpsCmd(object):
 
         self._setExpTime(cmd, expTime=expTime)
         cmd.inform(f'text="Running moveToPfsDesign with tolerance={tolerance} iteration={iteration} "')
-        cmd.inform(f'text="moveToPfsDesign with twoSteps={twoSteps} goHome={goHome}"')
+        cmd.inform(f'text="moveToPfsDesign with twoSteps={twoSteps} planSecondStep={planSecondStep} '
+                   f'goHome={goHome}"')
 
         visit = self.actor.visitor.setOrGetVisit(cmd)
 
@@ -2517,57 +2522,49 @@ class FpsCmd(object):
 
         try:
             if twoSteps:
-                moves = np.zeros((1, len(commandedIdx), iteration), dtype=eng.moveDtype)
-                commandedThetaRange = thetaRangeAll[commandedIdx]
-
-                # limit phi angle for first two tries
-                commandedLimitPhi = np.pi / 3 - self.cc.calibModel.phiIn[commandedIdx] - np.pi
-                commandedThetasVia = np.copy(commandedThetas)
-                commandedPhisVia = np.copy(commandedPhis)
-                for c in range(len(commandedIdx)):
-                    if commandedToDot[c]:
-                        continue
-                    if commandedPhis[c] > commandedLimitPhi[c]:
-                        commandedPhisVia[c] = commandedLimitPhi[c]
-                        commandedThetasVia[c] = commandedThetas[c] + (commandedPhis[c] - commandedLimitPhi[c]) / 2
-                        if commandedThetasVia[c] > commandedThetaRange[c]:
-                            commandedThetasVia[c] = commandedThetaRange[c]
-
-                _useScaling, _maxSegments, _maxTotalSteps = self.cc.useScaling, self.cc.maxSegments, self.cc.maxTotalSteps
+                # Cobras opening beyond 60 degrees go to an intermediate point on the line to
+                # their target, then straight out with synchronized motors; the second move
+                # is planned against neighbour collisions (some cobras wait folded, and its
+                # first move is split into waves taken from the iteration budget).  Dot
+                # cobras go straight to their dots on their ramps, as before.
                 _expTime = self.cc.expTime
-                self.cc.useScaling, self.cc.maxSegments, self.cc.maxTotalSteps = False, _maxSegments * 2, _maxTotalSteps * 2
-                cmd.inform(
-                    f'text="useScaling={self.cc.useScaling}, maxSegments={self.cc.maxSegments}, maxTotalSteps={self.cc.maxTotalSteps}"')
 
-                if shortExp:
-                    self._setExpTime(cmd, expTime=0.8)
+                def shortenExposure():
+                    if shortExp:
+                        self._setExpTime(cmd, expTime=0.8)
+
+                def restoreExposure():
+                    self._setExpTime(cmd, expTime=_expTime)
+
+                # Plan before anything moves, so the report comes first.  The waves come out
+                # of the iteration budget: at least one convergence iteration must remain.
+                plan = False
+                if planSecondStep and iteration >= 4:
+                    plan = movePlanner.planSecondStep(self.cc, commandedIdx, commandedThetas, commandedPhis,
+                                                      maxWaves=min(3, iteration - 3),
+                                                      maxTotalSteps=2 * self.cc.maxTotalSteps,
+                                                      noVia=commandedToDot)
+                    cmd.inform(f'text="two-step plan: {plan.summary()}"')
+                    for a, b, w in plan.unresolved:
+                        cmd.warn(f'text="cobras {a + 1} and {b + 1} may collide in wave {w + 1} '
+                                 f'of the second step"')
+                    for a, b in plan.finalCollisions:
+                        cmd.warn(f'text="cobras {a + 1} and {b + 1} collide at their targets"')
+                elif planSecondStep:
+                    cmd.warn(f'text="iteration={iteration} leaves no room for planned waves; '
+                             f'second step not planned"')
 
                 cmd.inform(f'text="Cobra goHome is set to be {goHome}"')
                 # INSTRM-2976: fast motor map disabled in the two-step convergence
-                dataPath, atThetas, atPhis, moves[0, :, :2] = \
-                    eng.moveThetaPhi(commandedIdx, commandedThetasVia, commandedPhisVia,
-                                     relative=False, local=True, tolerance=tolerance,
-                                     tries=2, homed=goHome, newDir=False, thetaFast=False, phiFast=False,
-                                     threshold=fastThreshold, thetaMargin=np.deg2rad(thetaMarginDeg),
-                                     phiRamp=commandedPhiRamp[:2], thetaRamp=commandedThetaRamp[:2],
-                                     unscaledPhi=commandedUnscaledPhi[:2])
-
-                self._setExpTime(cmd, expTime=_expTime)
-                self.cc.useScaling, self.cc.maxSegments, self.cc.maxTotalSteps = _useScaling, _maxSegments, _maxTotalSteps
-                cmd.inform(
-                    f'text="useScaling={self.cc.useScaling}, maxSegments={self.cc.maxSegments}, maxTotalSteps={self.cc.maxTotalSteps}"')
-
-                dataPath, atThetas, atPhis, moves[0, :, 2:] = \
-                    eng.moveThetaPhi(commandedIdx, commandedThetas, commandedPhis,
-                                     relative=False, local=True,
-                                     tolerance=tolerance,
-                                     tries=iteration - 2,
-                                     homed=False,
-                                     newDir=False, thetaFast=False, phiFast=False, threshold=fastThreshold,
+                dataPath, atThetas, atPhis, commandedMoves, plan = \
+                    eng.moveTwoSteps(commandedIdx, commandedThetas, commandedPhis,
+                                     tries=iteration, tolerance=tolerance, threshold=fastThreshold,
+                                     homed=goHome, newDir=False, plan=plan,
                                      thetaMargin=np.deg2rad(thetaMarginDeg),
-                                     phiRamp=commandedPhiRamp[2:], thetaRamp=commandedThetaRamp[2:],
-                                     unscaledPhi=commandedUnscaledPhi[2:],
-                                     )
+                                     phiRamp=commandedPhiRamp, thetaRamp=commandedThetaRamp,
+                                     unscaledPhi=commandedUnscaledPhi, noVia=commandedToDot,
+                                     beforeFirstStep=shortenExposure, afterFirstStep=restoreExposure)
+                moves = commandedMoves[np.newaxis]
 
             else:
                 dataPath, atThetas, atPhis, moves = eng.moveThetaPhi(commandedIdx, commandedThetas, commandedPhis,
