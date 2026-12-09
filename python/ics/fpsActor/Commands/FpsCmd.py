@@ -21,6 +21,7 @@ from ics.cobraCharmer import pfi as pfiControl
 from ics.cobraCharmer.cobraCoach import calculation
 from ics.cobraCharmer.cobraCoach import cobraCoach
 from ics.cobraCharmer.cobraCoach import engineer as eng
+from ics.cobraCharmer import homeReference as homeRef
 from ics.fpsActor import fpsFunction as fpstool
 from ics.fpsActor import fpsState
 from ics.fpsActor import najaVenator
@@ -30,7 +31,6 @@ from ics.fpsActor.utils import dotGeometry
 from ics.fpsActor.utils import dotMove
 from ics.fpsActor.utils import motorScales
 from ics.cobraCharmer import targetValidation
-from ics.fpsActor.utils.cobraCenters import updateCobraCenters
 from pfs.utils.database import opdb
 from pfs.utils import butler
 from pfs.utils.pfsConfigUtils import tweakTargetPosition
@@ -134,7 +134,6 @@ class FpsCmd(object):
             ('updateDotLoop', '<filename> [<stepsPerMove>] [@noMove]', self.updateDotLoop),
             ('testDotMove', '[<stepsPerMove>]', self.testDotMove),
             ('setDb', '[<host>] [<user>] [<port>] [<dbname>]', self.setDb),
-            ('updateCobrasCenters', '[@brokenOnly]', self.updateCobrasCenters),
             ('moveToDotByFlux', '[@sweep] [<nRemaining>]', self.moveToDotByFlux)
         ]
 
@@ -227,6 +226,7 @@ class FpsCmd(object):
         self._db = None
 
         self.xml = None
+        self.homeReference = None
 
         if self.actor.cc is not None:
             eng.setCobraCoach(self.actor.cc)
@@ -394,6 +394,42 @@ class FpsCmd(object):
 
         self.cc = cc
         eng.setCobraCoach(cc)
+        self.refreshHomeReference(cmd)
+
+    def refreshHomeReference(self, cmd):
+        """Read the latest validated home reference of the loaded model; warn when there is none or
+        when it is older than actorConfig['homeReference']['maxAgeDays'] (7 by default).
+
+        Returns
+        -------
+        `int` or `None`, the reference mcs_frame_id.
+        """
+        try:
+            if self.homeReference is None or self.homeReference.model is not self.cc.calibModel:
+                self.homeReference = homeRef.HomeReference(self.cc.calibModel)
+            frameId = self.homeReference.refresh(self.connectToDB(cmd))
+        except Exception as e:
+            cmd.warn(f'text="home reference not read: {e}"')
+            return None
+        name = self.homeReference.name
+        if frameId is None:
+            cmd.warn(f'text="no home reference for {name}"')
+            return None
+        try:
+            # taken_at is in the clock of the mcs host: the age is counted to the latest frame's
+            now = self.connectToDB(cmd).query_scalar('SELECT taken_at FROM mcs_exposure '
+                                                     'ORDER BY mcs_frame_id DESC LIMIT 1')
+            age = self.homeReference.age(pd.Timestamp(now))
+            tooOld = age > pd.Timedelta(days=self._homeReferenceConfig().get('maxAgeDays', 7.0))
+        except Exception as e:
+            cmd.warn(f'text="home reference of {name}: frame {frameId}, age not known: {e}"')
+            return frameId
+        report = cmd.warn if tooOld else cmd.inform
+        report(f'text="home reference of {name}: frame {frameId}, {age} old"')
+        return frameId
+
+    def _homeReferenceConfig(self):
+        return self.actor.actorConfig.get('homeReference') or {}
 
     def writeModel(self, cmd):
         """Save current model to XML file"""
@@ -1771,9 +1807,16 @@ class FpsCmd(object):
         # Invalidating previous pfsConfig.
         cmd.inform(f'pfsConfig=0x{pfsDesign.pfsDesignId:016x},{visit},inProgress')
 
+        # every cobra homed, both arms, theta to the side FIBER_REFERENCE is measured at, imaged: mcs may make
+        # the frame the home reference (actorConfig['homeReference']['enabled'])
+        fullHome = (self._homeReferenceConfig().get('enabled', False)
+                    and useMCS and not self.cc.trajectoryMode and not self.cc.simMode
+                    and thetaEnable and phiEnable and not thetaCCW
+                    and np.array_equal(np.sort(goodIdx), np.sort(self.cc.goodIdx)))
+
         try:
             diff = self.cc.moveToHome(goodCobra, thetaEnable=thetaEnable, phiEnable=phiEnable,
-                                  thetaCCW=thetaCCW, noMCS=noMCSexposure)
+                                      thetaCCW=thetaCCW, noMCS=noMCSexposure, homeReference=fullHome)
 
             if useMCS and thetaEnable and phiEnable and diff is not None:
                 self.logger.info(f'Averaged position offset compared with cobra center = {np.mean(diff)}')
@@ -1794,6 +1837,9 @@ class FpsCmd(object):
                 cmd.inform(f'text="Setting thetaAngle to the home position."')
 
             self.cc.setCurrentAngles(goodCobra, thetaAngles=self.atThetas[goodIdx], phiAngles=self.atPhis[goodIdx])
+
+            if fullHome and self.refreshHomeReference(cmd) != self.cc.frameNum:
+                cmd.warn(f'text="frame {self.cc.frameNum} is not the home reference: see mcs"')
 
         except Exception:
             convergenceFailed = True
@@ -1824,6 +1870,7 @@ class FpsCmd(object):
 
         self.cc.calibModel = pfiDesign.PFIDesign(pathlib.Path(self.xml))
         cmd.inform(f'text="Loading new XML file= {newXml}"')
+        self.refreshHomeReference(cmd)
 
         self.logger.info(f'Loading conversion matrix for {self.cc.frameNum}')
         frameNum = self.cc.frameNum
@@ -2197,6 +2244,7 @@ class FpsCmd(object):
         # sent to.  Claim it here rather than assume it.
         if not self.switchFMethod(cmd, 'target'):
             return
+        self.refreshHomeReference(cmd)
 
         start = time.time()
         convergenceFailed = False
@@ -2845,45 +2893,3 @@ class FpsCmd(object):
         boresightMeasure.calcBoresight(cmd, db, frameIds, pfsVisitId, writeToDB = writeToDB)
 
         cmd.finish(f'text="Boresight calculation is finished."')
-
-    def updateCobrasCenters(self, cmd):
-        """Update calibModel.centers from the last moveToHome MCS frame.
-
-        With @brokenOnly (default): updates only non-OK cobras, setting their center
-        directly to the observed spot position (angles unknown).
-        Without @brokenOnly: also updates good cobras by deriving the true center
-        from the observed tip position using forward-kinematics geometry at home.
-
-        Per-cobra info (old/new center, dx, dy, dist) is reported for non-OK cobras.
-        For good cobras, percentile statistics (p1/p50/p99) on dx, dy, dist are reported.
-        """
-        brokenOnly = 'brokenOnly' in cmd.cmd.keywords
-
-        label = 'non-OK' if brokenOnly else 'all'
-        cmd.inform(f'text="Updating {label} cobra centers from last moveToHome frame..."')
-
-        db = self.connectToDB(cmd)
-        cobraIds, isGood, oldX, oldY, newX, newY = updateCobraCenters(self.cc.calibModel, db=db, brokenOnly=brokenOnly)
-
-        dx = newX - oldX
-        dy = newY - oldY
-        dist = np.hypot(dx, dy)
-
-        # Per-cobra report for non-OK cobras (small set, detailed output useful)
-        brokenMask = ~isGood
-        for cobraId, ox, oy, nx, ny, ddx, ddy, d in zip(
-                cobraIds[brokenMask], oldX[brokenMask], oldY[brokenMask],
-                newX[brokenMask], newY[brokenMask],
-                dx[brokenMask], dy[brokenMask], dist[brokenMask]):
-            cmd.inform(f'text="cobra {cobraId}: '
-                       f'old=({ox:.3f},{oy:.3f}) new=({nx:.3f},{ny:.3f}) '
-                       f'dx={ddx:+.3f} dy={ddy:+.3f} dist={d:.3f} mm"')
-
-        # Percentile report for good cobras
-        if isGood.any():
-            for quantity, arr in [('dx', dx[isGood]), ('dy', dy[isGood]), ('dist', dist[isGood])]:
-                p1, p50, p99 = np.percentile(arr, [1, 50, 99])
-                cmd.inform(f'text="good cobras {quantity}: p1={p1:+.4f} p50={p50:+.4f} p99={p99:+.4f} mm"')
-
-        cmd.finish(f'text="{len(cobraIds)} cobra centers updated '
-                   f'({isGood.sum()} good, {brokenMask.sum()} non-OK)"')
