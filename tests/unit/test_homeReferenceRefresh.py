@@ -94,3 +94,60 @@ def testAgeNotKnownOnlyWarns():
     cmd = Cmd()
     assert FpsCmd.refreshHomeReference(fps(T0, latest=pd.Timestamp('2026-12-09', tz='UTC')), cmd) == 1234500
     assert len(cmd.warns) == 1 and 'age not known' in cmd.warns[0]
+
+
+def testPlateCorrectionSwitch():
+    """The plate transform is set only when recorded, with anchors and a home reference; it corrects the cobras
+    asked for only when applied; it is cleared."""
+    sentinel = object()
+    toDot = np.array([False, True, False])
+    cases = ((dict(record=False, anchors=[2]), T0, None, ''),
+             (dict(anchors=[]), T0, None, ''),
+             (dict(anchors=[2]), None, None, 'no home reference'),
+             (dict(anchors=[1]), T0, None, 'working cobras'),
+             (dict(anchors=[2]), T0, [False] * 3, ''),
+             (dict(anchors=[2], apply=True), T0, toDot, ''),
+             (dict(anchors=2), T0, None, 'no plate transform'))
+    for config, takenAt, expected, warning in cases:
+        cmd = Cmd()
+        self = fps(takenAt)
+        self.actor.actorConfig['plateTransform'] = config
+        self.cc.plateCorrection = sentinel
+        self.cc.nCobras = 3
+        self.clearPlateCorrection = lambda self=self: FpsCmd.clearPlateCorrection(self)
+        self._plateConfig = lambda self=self: FpsCmd._plateConfig(self)
+        self._setPlateCorrection = lambda cmd, cobras, self=self: FpsCmd._setPlateCorrection(self, cmd, cobras)
+        FpsCmd.refreshHomeReference(self, Cmd())
+        FpsCmd.setPlateCorrection(self, cmd, toDot)
+        assert (warning in cmd.warns[-1]) if warning else not [w for w in cmd.warns if 'plate' in w]
+        if expected is None:
+            assert self.cc.plateCorrection is None
+        else:
+            np.testing.assert_array_equal(self.cc.plateCorrection.cobras, expected)
+            assert self.cc.plateCorrection.apply == bool(config.get('apply', False))
+            FpsCmd.clearPlateCorrection(self)
+            assert self.cc.plateCorrection is None
+
+
+def testRecordPlateTransform():
+    """The convergence's row is written once it has one; a failure to write only warns."""
+    class Db:
+        def __init__(self, fail=False):
+            self.rows, self.fail = [], fail
+
+        def insert_kw(self, table, **row):
+            if self.fail:
+                raise RuntimeError('relation "plate_transform" does not exist')
+            self.rows.append((table, row))
+
+    row = dict(failure=None, method='poly2')
+    plate = types.SimpleNamespace(row=lambda visit: dict(row, pfs_visit_id=visit), source='poly2 on 3 of 3 frames')
+    for p, fail, written, warned in ((None, False, 0, False), (plate, False, 1, False), (plate, True, 0, True),
+                                     (types.SimpleNamespace(row=lambda visit: None, source=''), False, 0, False)):
+        cmd, db = Cmd(), Db(fail)
+        self = types.SimpleNamespace(cc=types.SimpleNamespace(plateCorrection=p), connectToDB=lambda cmd: db)
+        FpsCmd.recordPlateTransform(self, cmd, 123456)
+        assert len(db.rows) == written and bool(cmd.warns) == warned
+        assert all(w.count('"') == 2 for w in cmd.warns)
+        if written:
+            assert db.rows[0] == ('plate_transform', dict(row, pfs_visit_id=123456))

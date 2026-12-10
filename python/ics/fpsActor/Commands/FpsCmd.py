@@ -22,6 +22,7 @@ from ics.cobraCharmer.cobraCoach import calculation
 from ics.cobraCharmer.cobraCoach import cobraCoach
 from ics.cobraCharmer.cobraCoach import engineer as eng
 from ics.cobraCharmer import homeReference as homeRef
+from ics.cobraCharmer import plateTransform as plateTf
 from ics.fpsActor import fpsFunction as fpstool
 from ics.fpsActor import fpsState
 from ics.fpsActor import najaVenator
@@ -37,6 +38,9 @@ from pfs.utils.pfsConfigUtils import tweakTargetPosition
 from pfs.utils.versions import collectVersions
 import ics.utils.cmd as cmdUtils
 from pfs.datamodel import TargetType
+
+# actorConfig['plateTransform'] overrides these, plus any of ics.cobraCharmer.plateTransform.FIT_KEYS
+PLATE_DEFAULTS = dict(record=True, apply=False, anchors=(), critical=())
 
 reload(vis)
 
@@ -427,6 +431,58 @@ class FpsCmd(object):
         report = cmd.warn if tooOld else cmd.inform
         report(f'text="home reference of {name}: frame {frameId}, {age} old"')
         return frameId
+
+    def _plateConfig(self):
+        config = dict(PLATE_DEFAULTS)
+        config.update(self.actor.actorConfig.get('plateTransform') or {})
+        return config
+
+    def setPlateCorrection(self, cmd, cobras):
+        """With actorConfig['plateTransform']['record'], fit the plate transform of the convergence from now on
+        against the current home reference (`ics.cobraCharmer.plateTransform.ConvergencePlate`); with its 'apply'
+        too, move the positions measured of `cobras` (bool per cobra) into the frame of the model's centres.
+        Never raises."""
+        self.clearPlateCorrection()
+        try:
+            self._setPlateCorrection(cmd, cobras)
+        except Exception as e:
+            self.clearPlateCorrection()
+            reason = str(e).replace('"', "'")
+            cmd.warn(f'text="no plate transform: {reason}"')
+
+    def _setPlateCorrection(self, cmd, cobras):
+        config = self._plateConfig()
+        if not config['record'] or not len(config['anchors']):
+            return
+        if self.homeReference is None or self.homeReference.frameId is None:
+            cmd.warn('text="no home reference: no plate transform"')
+            return
+        apply = bool(config['apply'])
+        self.cc.plateCorrection = plateTf.ConvergencePlate(
+            self.homeReference, config['anchors'], critical=config['critical'], cobras=cobras, apply=apply,
+            fit={k: config[k] for k in plateTf.FIT_KEYS if k in config})
+        what = f'applied to {int(cobras.sum())} cobras' if apply else 'recorded only'
+        cmd.inform(f'text="plate transform, home reference {self.homeReference.frameId}: {what}"')
+
+    def recordPlateTransform(self, cmd, visit):
+        """Write the convergence's plate transform (``plate_transform``); never raises."""
+        plate = self.cc.plateCorrection
+        if plate is None:
+            return
+        try:
+            row = plate.row(visit)
+            if row is None:
+                return
+            self.connectToDB(cmd).insert_kw('plate_transform', **row)
+            cmd.inform(f'text="plate transform of visit {visit}: {plate.source}'
+                       f'{"" if row["failure"] is None else "; last fit refused: " + row["failure"]}"')
+        except Exception as e:
+            reason = str(e).replace('"', "'")
+            cmd.warn(f'text="plate transform of visit {visit} not recorded: {reason}"')
+
+    def clearPlateCorrection(self):
+        """Positions as measured again."""
+        self.cc.plateCorrection = None
 
     def _homeReferenceConfig(self):
         return self.actor.actorConfig.get('homeReference') or {}
@@ -2563,6 +2619,11 @@ class FpsCmd(object):
         # raises, moveToDotByFlux must not blind-move on stale indices.
         self.dotTracker = self.dotCobras = self.dotRun = None
 
+        # the dots are fixed to the plate, the sky targets are in the frame the cobras are measured in
+        toDot = np.zeros(self.cc.nCobras, bool)
+        toDot[commandedIdx[commandedToDot]] = True
+        self.setPlateCorrection(cmd, cobras=toDot)
+
         try:
             if twoSteps:
                 moves = np.zeros((1, len(commandedIdx), iteration), dtype=eng.moveDtype)
@@ -2674,6 +2735,8 @@ class FpsCmd(object):
             raise
 
         finally:
+            self.recordPlateTransform(cmd, visit)
+            self.clearPlateCorrection()
             pfsConfig.convergenceParams['elapsedTime'] = round(time.time() - start, 3)
             self._finalizeWriteIngestPfsConfig(pfsConfig, cmd=cmd,
                                                convergenceFailed=convergenceFailed,
