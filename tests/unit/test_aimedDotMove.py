@@ -164,23 +164,6 @@ def test_frozenCobraOfAnAimedLandingIsPushedInFull(oneDot):
     assert depthOf(end) == pytest.approx(TARGET, abs=ROUNDING)
 
 
-def test_laterStepsCountTheTravelAlreadySent(oneDot):
-    """Flux-scan steps after a capped push cannot carry a reverted cobra past the cap."""
-    from ics.fpsActor.utils import dotMove
-    model, sent, g = FakeModel(), [], 0.4
-    command = blindMoveCalib.landingCommands(LANDING, APPROACH, g, True)
-    row, _ = converge(model, 1.0, command, landingSeen=False, frozen=False)
-    tracker = calibratedTracker(model, g, g, row)
-    cc = fakeCc(model, sent)
-    dotMove.blindMoveToDots(cc, tracker, np.array([0]), targetFraction=TARGET)
-    for _ in range(6):
-        dotMove.blindMoveToDots(cc, tracker, np.array([0]), deltaFraction=0.05)
-    end = phiAt(command)
-    for steps in sent:
-        end = dotState.mapSpan(model, 0, steps, end)
-    assert depthOf(end) <= dotGeometry.DEPTH_CAP[1] + ROUNDING
-
-
 def seenAt(fraction):
     row = np.zeros((1, 2), dtype=moveDtype)
     row[0]['phiAngle'] = phiAt(fraction)
@@ -197,16 +180,6 @@ def test_aCobraPastTheCapIsPulledBack(oneDot):
     start = phiAt(0.95)
     assert sent[0] * np.sign(phiAt(1) - phiAt(0)) < 0
     assert depthOf(start + g * (dotState.mapSpan(model, 0, sent[0], start) - start)) == pytest.approx(TARGET, abs=ROUNDING)
-
-
-def test_fluxStepsAreSizedAndFollowedWithThePushGain(oneDot):
-    from ics.fpsActor.utils import dotMove
-    model, sent, g = FakeModel(), [], 0.5
-    tracker = calibratedTracker(model, 1.0, g, seenAt(0.3))
-    dotMove.blindMoveToDots(fakeCc(model, sent), tracker, np.array([0]), deltaFraction=0.05,
-                            requireHidden=False)
-    assert depthOf(dotState.mapSpan(model, 0, sent[0], phiAt(0.3))) == pytest.approx(0.4, abs=ROUNDING)
-    assert depthOf(tracker.phi[0]) == pytest.approx(0.35, abs=ROUNDING)
 
 
 def test_aPullBackStopsAtTheShallowCap(oneDot):

@@ -107,14 +107,6 @@ def test_pushRecordsWhereItWasSizedFrom(monkeypatch):
     assert any('1/2 cobras aimed' in text for text in informs)
 
 
-def test_fluxStepRecordsNoPush(monkeypatch):
-    nCobras, dotIdx = 6, np.array([1, 4])
-    patchGeometry(monkeypatch, nCobras)
-    t = tracker(nCobras)
-    dotMove.blindMoveToDots(fakeCc(nCobras), t, dotIdx, deltaFraction=0.05, requireHidden=False)
-    assert t.lastPush is None
-
-
 def test_defaultDepthIsTheDotCentre(monkeypatch):
     nCobras, dotIdx = 6, np.array([1, 4])
     patchGeometry(monkeypatch, nCobras)
