@@ -87,7 +87,7 @@ def createBlackDotDesign(calibModel, movingIdx, designName='', versions=None, do
     moveToPfsDesign reads to converge on the same turned dots.
     """
     if dotThetaOffset:
-        positions = dotGeometry.dotPositions(calibModel.centers, dotThetaOffset)
+        positions = dotGeometry.dotPositions(calibModel, thetaOffset=dotThetaOffset)
         xy = np.column_stack((positions.real, positions.imag))
     else:
         xy = np.column_stack((dots.x.to_numpy(), dots.y.to_numpy()))

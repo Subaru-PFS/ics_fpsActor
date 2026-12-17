@@ -116,93 +116,47 @@ class NajaVenator(object):
 
 
 class CobraTargetTable(object):
-    def __init__(self, visitid, tries, calibModel, designID, goHome=False):
+    """The cobra_target rows of a convergence visit.
+
+    With `initialFrame`, iteration 0 is a frame taken before any move (`makeInitialTargetTable`) and
+    iteration n the frame after the n-th move; without, iteration n is the frame after move n + 1
+    (`makeTargetTableFromTargetPositions`).
+    """
+
+    def __init__(self, visitid, tries, calibModel, designID, initialFrame=False):
         self._dbConn = opdb.OpDB()
         self.visitid = visitid
         self.tries = tries
         self.designID = designID
-        self.goHome = goHome
-        
-        if self.goHome is True:
-            self.iteration = tries+1     
-        else:
-            self.iteration = tries
-
         self.calibModel = calibModel
+        self.firstMove = 1 if initialFrame else 0
 
-    def makeTargetTable(self, moves, cobraCoach, goodIdx):
-        """Make the target table for the convergence move."""
-        cc = cobraCoach
-
-        pfs_config_id = self.designID
-
-        firstStepMove = moves['position'][:, 0]
-        firstThetaAngle = moves['thetaAngle'][:, 0]
-        firstPhiAngle = moves['phiAngle'][:, 0]
-
-        targetStepMove = moves['position'][:, 2]
-        targetThetaAngle = moves['thetaAngle'][:, 2]
-        targetPhiAngle = moves['phiAngle'][:, 2]
-
-        targetTable = {'pfs_visit_id': [],
-                       'iteration': [],
-                       'cobra_id': [],
-                       'pfs_config_id': [],
-                       'pfi_nominal_x_mm': [],
-                       'pfi_nominal_y_mm': [],
-                       'pfi_target_x_mm': [],
-                       'pfi_target_y_mm': [],
-                       'flags':[]
-                       }
-
-        for iteration in range(self.iteration):
-            for idx in range(cc.nCobras):
-                targetTable['pfs_visit_id'].append(self.visitid)
-                targetTable['pfs_config_id'].append(pfs_config_id)
-
-                targetTable['cobra_id'].append(idx + 1)
-                targetTable['iteration'].append(iteration)
-
-                targetTable['pfi_nominal_x_mm'].append(self.calibModel.centers[idx].real)
-                targetTable['pfi_nominal_y_mm'].append(self.calibModel.centers[idx].imag)
-                targetTable['flags'].append(0)
-
-                if idx in cc.badIdx or idx not in goodIdx:
-                    # Using cobra center for bad cobra targets
-                    targetTable['pfi_target_x_mm'].append(self.calibModel.centers[idx].real)
-                    targetTable['pfi_target_y_mm'].append(self.calibModel.centers[idx].imag)
-                else:
-                    if self.goHome is True:
-                        if iteration == 0:
-                            targetTable['pfi_target_x_mm'].append(self.calibModel.centers[idx].real)
-                            targetTable['pfi_target_y_mm'].append(self.calibModel.centers[idx].imag)
-                        elif iteration == 1 or iteration == 2:
-                            targetTable['pfi_target_x_mm'].append(firstStepMove[goodIdx == idx].real[0])
-                            targetTable['pfi_target_y_mm'].append(firstStepMove[goodIdx == idx].imag[0])
-                        else:
-                            targetTable['pfi_target_x_mm'].append(targetStepMove[goodIdx == idx].real[0])
-                            targetTable['pfi_target_y_mm'].append(targetStepMove[goodIdx == idx].imag[0])
-                    else:
-                    
-                        if iteration < 2:
-                            targetTable['pfi_target_x_mm'].append(firstStepMove[goodIdx == idx].real[0])
-                            targetTable['pfi_target_y_mm'].append(firstStepMove[goodIdx == idx].imag[0])
-                        else:
-                            targetTable['pfi_target_x_mm'].append(targetStepMove[goodIdx == idx].real[0])
-                            targetTable['pfi_target_y_mm'].append(targetStepMove[goodIdx == idx].imag[0])
-
-        self.dataTable = pd.DataFrame(targetTable)
-
-        return self.dataTable
-
-    def makeTargetTableFromTargetPositions(self, targetPositions, cobraCoach, goodIdx):
-        """Make the target table for the convergence move.
+    def makeInitialTargetTable(self, positions, cobraCoach):
+        """Make the target table of iteration 0.
 
         Parameters
         ----------
-        targetPositions : ndarray, shape (len(goodIdx), nIter), complex
+        positions : ndarray, shape (nCobras,), complex
+            Where each cobra is (mm); a bad cobra's target is its centre.
+        cobraCoach : CobraCoach
+        """
+        cc = cobraCoach
+        centers = self.calibModel.centers
+        targets = np.where(np.isin(np.arange(cc.nCobras), cc.badIdx), centers, positions)
+        self.dataTable = pd.DataFrame(dict(pfs_visit_id=self.visitid, iteration=0,
+                                           cobra_id=np.arange(1, cc.nCobras + 1), pfs_config_id=self.designID,
+                                           pfi_nominal_x_mm=centers.real, pfi_nominal_y_mm=centers.imag,
+                                           pfi_target_x_mm=targets.real, pfi_target_y_mm=targets.imag, flags=0))
+        return self.dataTable
+
+    def makeTargetTableFromTargetPositions(self, targetPositions, cobraCoach, goodIdx):
+        """Make the target table of the frames after each move.
+
+        Parameters
+        ----------
+        targetPositions : ndarray, shape (len(goodIdx), tries), complex
             Commanded focal-plane position for each moving cobra at each
-            iteration, pre-computed before movement starts.
+            move, pre-computed before movement starts.
         cobraCoach : CobraCoach
         goodIdx : ndarray
             Global cobra indices of cobras that will move.
@@ -223,7 +177,7 @@ class CobraTargetTable(object):
                        'flags': []
                        }
 
-        for iteration in range(self.iteration):
+        for iteration in range(self.firstMove, self.firstMove + self.tries):
             for idx in range(cc.nCobras):
                 targetTable['pfs_visit_id'].append(self.visitid)
                 targetTable['pfs_config_id'].append(self.designID)
@@ -237,16 +191,9 @@ class CobraTargetTable(object):
                     targetTable['pfi_target_x_mm'].append(self.calibModel.centers[idx].real)
                     targetTable['pfi_target_y_mm'].append(self.calibModel.centers[idx].imag)
                 else:
-                    localIdx = goodIdxMap[idx]
-                    if self.goHome and iteration == 0:
-                        # Cobra is at home; target = center
-                        targetTable['pfi_target_x_mm'].append(self.calibModel.centers[idx].real)
-                        targetTable['pfi_target_y_mm'].append(self.calibModel.centers[idx].imag)
-                    else:
-                        moveIter = max(0, iteration - 1) if self.goHome else iteration
-                        targetPos = targetPositions[localIdx, moveIter]
-                        targetTable['pfi_target_x_mm'].append(targetPos.real)
-                        targetTable['pfi_target_y_mm'].append(targetPos.imag)
+                    targetPos = targetPositions[goodIdxMap[idx], iteration - self.firstMove]
+                    targetTable['pfi_target_x_mm'].append(targetPos.real)
+                    targetTable['pfi_target_y_mm'].append(targetPos.imag)
 
         self.dataTable = pd.DataFrame(targetTable)
         return self.dataTable

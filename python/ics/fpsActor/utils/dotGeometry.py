@@ -97,8 +97,9 @@ def dotThetaOffsetOf(header):
     return float(header.get(DOT_THETA_OFFSET_CARD, 0.0))
 
 
-def dotPositions(centers, thetaOffset=0.0):
-    """Black dot centres, optionally turned about their own cobra centres.
+def dotPositions(calibModel, thetaOffset=0.0):
+    """Black dot centres in the frame of the model's cobra geometry, optionally turned about their own cobra
+    centres.
 
     A turned dot keeps its distance to the cobra centre, so the phi angle that reaches it
     is unchanged and only theta differs: the fibre lands where MCS can see it.  That is
@@ -106,18 +107,19 @@ def dotPositions(centers, thetaOffset=0.0):
 
     Parameters
     ----------
-    centers : `numpy.ndarray` of `complex`, (nCobras,)
-        Cobra centres, mm.
+    calibModel : `ics.cobraCharmer.pfiDesign.PFIDesign`
+        Its home reference, if one is applied, maps the dot catalogue (XML frame).
     thetaOffset : `float`
         Turn in degrees.  0 returns the calibrated dots unchanged.
 
     Returns
     -------
-    `numpy.ndarray` of `complex`, (nCobras,)
+    `numpy.ndarray` of `complex`, (nCobras,), mm
     """
-    dots = sgfm.xDot.to_numpy() + 1j * sgfm.yDot.to_numpy()
+    dots = calibModel.toCurrentFrame(sgfm.xDot.to_numpy() + 1j * sgfm.yDot.to_numpy())
     if not thetaOffset:
         return dots
+    centers = calibModel.centers
     return centers + (dots - centers) * np.exp(1j * np.deg2rad(thetaOffset))
 
 
@@ -165,7 +167,7 @@ def computeDotAngles(cc, phiFloor=np.radians(15.0), minRangeDeg=30.0, dotThetaOf
     L2, rDot = _sgfmArrays()
     nCobras = len(cc.allCobras)
 
-    dotPos = dotPositions(cc.calibModel.centers, dotThetaOffset)
+    dotPos = dotPositions(cc.calibModel, thetaOffset=dotThetaOffset)
 
     # IK: theta that places the elbow so phi sweeps through the dot center
     thetaSol, phiSol, _ = cc.pfi.positionsToAngles(cc.allCobras, dotPos)

@@ -451,7 +451,7 @@ def rampResidual(db, visit, iteration, nCobras):
 
 
 def blindMoveRecords(cc, tracker, dotGlobalIdx, visit, db, positions, landingFraction, *,
-                     goHome, dataDir, theta, phiLandingCommand, calibId,
+                     initialFrame, dataDir, theta, phiLandingCommand, calibId,
                      approachFraction=dotGeometry.RAMP_APPROACH_FRACTION):
     """The landing and the push of every dot cobra, as rows of `BLIND_MOVE_TABLE`.
 
@@ -473,9 +473,8 @@ def blindMoveRecords(cc, tracker, dotGlobalIdx, visit, db, positions, landingFra
         returns them; read with cc.cobraInfo['detected'] of that frame.
     landingFraction : `float`
         Depth the ramp landed at.
-    goHome : `bool`
-        Whether the convergence started with a move home, which takes cobra_target
-        iteration 0.
+    initialFrame : `bool`
+        Whether cobra_target iteration 0 is a frame taken before any move.
     dataDir : `str`
         Run data directory of the convergence.
     theta : `numpy.ndarray` of `float`, (nCobras,)
@@ -524,9 +523,9 @@ def blindMoveRecords(cc, tracker, dotGlobalIdx, visit, db, positions, landingFra
         aimedBy[tracker.calibrated[idx]] = int(calibId)
 
     # The landing starts after move nIter - 2, which is cobra_target iteration nIter - 1
-    # when a move home took iteration 0.
+    # when a frame taken before any move is iteration 0.
     nIter = rows.shape[1]
-    residual = rampResidual(db, visit, nIter - 1 if goHome else nIter - 2, nCobras)
+    residual = rampResidual(db, visit, nIter - 1 if initialFrame else nIter - 2, nCobras)
 
     dotTarget = push.dotTarget.to_numpy(dtype=float)
     return pd.DataFrame(dict(
