@@ -64,6 +64,9 @@ class FpsCmd(object):
         self.dotCobras = None
         # The conditions of the last dot convergence, as dotMove.blindMoveRecords takes them.
         self.dotRun = None
+        # True while the dot cobras sit at the landing of a noBlindMove convergence, with
+        # nothing moved since: what doBlindMove pushes from.
+        self.dotPushPending = False
         # Declare the commands we implement. When the actor is started
         # these are registered with the parser, which will call the
         # associated methods when matched. The callbacks will be
@@ -106,6 +109,7 @@ class FpsCmd(object):
              self.moveToPfsDesign),
             ('dotConfig', '[<dotLanding>] [<dotTarget>] [<dotLandingAim>] [@reset]', self.dotConfig),
             ('measureBlindMove', '', self.measureBlindMove),
+            ('doBlindMove', '[<dotTarget>]', self.doBlindMove),
             ('calibrateBlindMove',
              '<visits> [@operatingPoint] [<priorCalib>] [<minRuns>] [@dryRun]',
              self.calibrateBlindMove),
@@ -1147,6 +1151,59 @@ class FpsCmd(object):
             return
         cmd.finish('text="measureBlindMove done"')
 
+    def _doBlindMove(self, cmd, dotTarget):
+        """Push the dot cobras of the last convergence open loop to ``dotTarget``.
+
+        Parameters
+        ----------
+        cmd : `Command`
+        dotTarget : `float`
+            Dot fraction the push aims at.
+
+        Returns
+        -------
+        `pandas.DataFrame` or None
+            The push, ``dotTracker.lastPush``; None without a tracker (an unreadable run
+            directory), when nothing sizes the push.
+        """
+        self.dotPushPending = False
+        if self.dotTracker is None:
+            return None
+        dotThetaOffset = self.dotRun['dotThetaOffset']
+        dotMove.blindMoveToDots(self.cc, self.dotTracker, self.dotCobras, cmd=cmd,
+                                targetFraction=dotTarget, requireHidden=not dotThetaOffset,
+                                dotThetaOffset=dotThetaOffset)
+        return self.dotTracker.lastPush
+
+    def doBlindMove(self, cmd):
+        """Push the dot cobras of the last moveToPfsDesign noBlindMove to their target.
+
+        The push moveToPfsDesign makes without noBlindMove, from the landing that
+        convergence left: the cobras must not have moved since.  The target is the
+        dotTarget keyword, else the one given to that convergence, else the dotConfig /
+        fps.yaml one; the landing is the convergence's.  The pfsConfig of the convergence
+        is not changed.
+        """
+        cmdKeys = cmd.cmd.keywords
+        if not self.dotPushPending or self.dotRun is None:
+            cmd.fail('text="doBlindMove: no dot landing to push from; run moveToPfsDesign '
+                     'noBlindMove on a black-dot design first, and move no cobra between"')
+            return
+        requested = (cmdKeys['dotTarget'].values[0] if 'dotTarget' in cmdKeys
+                     else self.dotRun.get('dotTarget'))
+        try:
+            _, dotTarget = dotMove.dotDepths(self._convergenceConfig(),
+                                             dotLanding=self.dotRun['landingFraction'],
+                                             dotTarget=requested)
+        except ValueError as e:
+            cmd.fail(f'text="doBlindMove: {e}"')
+            return
+
+        push = self._doBlindMove(cmd, dotTarget)
+        nPushed = 0 if push is None else len(push)
+        cmd.finish(f'text="doBlindMove: {nPushed}/{len(self.dotCobras)} dot cobras pushed '
+                   f'to dotTarget={dotTarget}"')
+
     DOT_CONFIG_KEYS = ('dotLanding', 'dotTarget', 'dotLandingAim')
     """The fps.yaml convergence values dotConfig may override."""
 
@@ -1721,6 +1778,7 @@ class FpsCmd(object):
 
         self.setExpTimeFromCmd(cmd, doFinish=False)
         cmd.inform(f'text="Setting moveToHome noMCSexposure={noMCSexposure}"')
+        self.dotPushPending = False
 
         # create or load design.
         if designId:
@@ -2402,6 +2460,7 @@ class FpsCmd(object):
         # Drop any previous visit's scan state up front: if this convergence
         # raises, measureBlindMove must not record against stale indices.
         self.dotTracker = self.dotCobras = self.dotRun = None
+        self.dotPushPending = False
 
         # ── frame 0 ───────────────────────────────────────────────────────────
         # With goHome or refreshHomeReference, a frame is taken before any move, after goHome homes the cobras
@@ -2666,19 +2725,18 @@ class FpsCmd(object):
                                    dotThetaOffset=dotThetaOffset,
                                    initialFrame=initialFrame, dataDir=self.cc.runManager.dataDir,
                                    theta=thetaDot.copy(), phiLandingCommand=phiLandingCommand,
-                                   calibId=dotCalibId)
+                                   calibId=dotCalibId,
+                                   dotTarget=cmdKeys['dotTarget'].values[0] if 'dotTarget' in cmdKeys
+                                   else None)
                 self.dotTracker, self.dotCobras = dotMove.makeTracker(
                     self.cc, cmd=cmd, blindIterations=1 if dotThetaOffset else 0, gains=dotGains)
 
                 if noBlindMove:
                     cmd.inform('text="blindMove: skipped; the fleet stays at the ramp '
                                'landing depth"')
-                # Without a tracker (an unreadable run directory) nothing sizes the push.
-                elif self.dotTracker is not None:
-                    dotMove.blindMoveToDots(self.cc, self.dotTracker, self.dotCobras,
-                                            cmd=cmd, targetFraction=dotTarget,
-                                            requireHidden=not dotThetaOffset,
-                                            dotThetaOffset=dotThetaOffset)
+                    self.dotPushPending = self.dotTracker is not None
+                else:
+                    self._doBlindMove(cmd, dotTarget)
                 # Recorded only if the calibration moved at least one cobra: its landing
                 # aimed, or its push sized with calibrated gains.
                 push = None if self.dotTracker is None else self.dotTracker.lastPush
