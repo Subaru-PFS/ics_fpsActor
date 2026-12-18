@@ -19,6 +19,7 @@ import opscore.protocols.types as types
 import pandas as pd
 from ics.cobraCharmer import pfi as pfiControl
 from ics.cobraCharmer.cobraCoach import calculation
+from ics.cobraCharmer.cobraCoach import calculus
 from ics.cobraCharmer.cobraCoach import cobraCoach
 from ics.cobraCharmer.cobraCoach import engineer as eng
 from ics.cobraCharmer import homeReference as homeRef
@@ -868,8 +869,29 @@ class FpsCmd(object):
         for i in range(nreps):
             t1 = time.time()
             self.cc.pfi.moveSteps(cobras, thetaSteps, phiSteps, thetaFast=False, phiFast=False)
+            self._recordPredictedAngles(goodIdx, thetaSteps, phiSteps)
             t2 = time.time()
             self.logger.info(f'moveSteps {i+1}/{nreps}: {t2-t1:0.3f} {t2-t0:0.3f}')
+
+    def _recordPredictedAngles(self, cobraIdx, thetaSteps, phiSteps):
+        """Record in cobraCoach the angles the slow motor maps predict after a move in steps.
+
+        Each cobra moves from the angles cobraCoach holds for it; a map ends at the hard stop,
+        so a move past it stops there. When cobraCoach holds no position at all, nothing is
+        recorded.
+        """
+        if np.all(self.cc.cobraInfo['position'] == 0):
+            return
+        maxStep = np.max(np.abs([thetaSteps, phiSteps]))
+        if not maxStep:
+            return
+
+        slow = np.zeros(len(cobraIdx), dtype=bool)
+        thetaT, phiT = calculus.interpolateMoves(cobraIdx, maxStep,
+                                                 self.cc.cobraInfo['thetaAngle'][cobraIdx],
+                                                 self.cc.cobraInfo['phiAngle'][cobraIdx],
+                                                 thetaSteps, phiSteps, slow, slow, self.cc.calibModel)
+        self.cc.setCurrentAngles(self.cc.allCobras[cobraIdx], thetaAngles=thetaT[:, -1], phiAngles=phiT[:, -1])
 
     @staticmethod
     def _depthText(stats):
@@ -1698,6 +1720,27 @@ class FpsCmd(object):
 
         cmd.finish(f'fpsDesignId=0x{pfsDesign.pfsDesignId:016x}')
 
+    def _writeLastKnownTargets(self, cmd, visit, designId):
+        """Write cobra_target of the visit's first frame: each cobra where it was last known.
+
+        The positions are the last ones cobraCoach recorded: measured after the moves it makes
+        with an exposure, expected after a home without one or after steps sent straight to
+        the FPGA (`_recordPredictedAngles`). A cobra with no recorded position (zero or not
+        finite) is targeted at its centre, and so is a bad one. When no position is recorded
+        at all, nothing is written.
+        """
+        centers = self.cc.calibModel.centers
+        positions = self.cc.cobraInfo['position']
+        known = np.isfinite(positions) & (positions != 0)
+        if not known.any():
+            cmd.warn('text="no cobra position known: mcs identifies this frame without targets"')
+            return
+
+        cobraTargetTable = najaVenator.CobraTargetTable(visit, 0, self.cc.calibModel, designId,
+                                                        initialFrame=True)
+        cobraTargetTable.makeInitialTargetTable(np.where(known, positions, centers), self.cc)
+        cobraTargetTable.writeTargetTable()
+
     def _exposeMcsAndUpdateAngles(self, cmd, expTime):
         """Take an MCS exposure and update the current cobra angles from measured positions.
 
@@ -1757,6 +1800,7 @@ class FpsCmd(object):
         expTime = cmdKeys['expTime'].values[0] if 'expTime' in cmdKeys else None
         visit = self.actor.visitor.setOrGetVisit(cmd)
 
+        self._writeLastKnownTargets(cmd, visit=visit, designId=designId)
         self._exposeMcsAndUpdateAngles(cmd, expTime)
         pfsConfig = self._buildPfsConfigFromMcs(cmd, visit=visit, designId=designId)
         cmd.finish(f'text="{pfsConfig.filename} successfully generated..."')
