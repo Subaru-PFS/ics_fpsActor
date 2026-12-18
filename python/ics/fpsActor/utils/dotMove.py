@@ -23,29 +23,6 @@ from ics.fpsActor.utils import blindMoveCalib
 from ics.fpsActor.utils import dotGeometry
 from ics.fpsActor.utils import dotState
 
-SCAN_STEP_FRACTION = 0.05
-"""How much deeper each flat of the flux scan drives the fleet."""
-
-HIDDEN_FLUX = 0.01
-"""Residual flux at or below which a cobra counts as hidden and is left alone.
-
-A cobra above it is short of its dot rather than past it: the approach is always from the
-entry side, so more depth is the only correction needed and the never-reverse rule holds.
-
-The level is a compromise the scans measure directly.  Replaying the three 13-point scans
-of 2026-07-24 and 2026-09-01 against this rule, a cobra stops about three times short of
-the depth it went on to reach in the same scan; at 0.05 it stopped ten to fifteen times
-short.  Going lower costs more than it buys: a cobra whose floor lies above the level
-never satisfies it, is stepped on every remaining flat and climbs the far side of its own
-curve, and at 0.005 that happens to some hundred cobras against forty here.
-
-What the level cannot do is beat its own units.  flux_ratio_norm divides by the parked
-monitor fibres, but their reading moved 0.858 to 0.972 between two scans on one night and
-jumped 15 per cent within a scan, so any absolute figure is applied to a scale that
-wanders.  Stopping instead when a flat fails to improve on the last reaches each cobra's
-own floor in all three scans and needs no level at all -- see the note on observe().
-"""
-
 PLAUSIBLE_FRACTION = (-1.0, 2.0)
 """How far outside its dot an estimate may put a cobra before it is disbelieved.
 
@@ -309,12 +286,12 @@ def landingFractions(landing, gains, nCobras, approach=dotGeometry.RAMP_APPROACH
 
 
 def blindMoveToDots(cc, tracker, dotGlobalIdx, cmd=None, targetFraction=None,
-                    deltaFraction=None, stillLit=None, requireHidden=True, dotThetaOffset=0.0):
+                    requireHidden=True, dotThetaOffset=0.0):
     """Step every hidden dot cobra to its target depth, open loop.
 
-    The tracker is advanced by whatever is commanded, so calling this repeatedly -- as
-    the flux scan does -- steps the cobra on from where the previous call left it rather
-    than from where the convergence ended.
+    The tracker is advanced by whatever is commanded, so calling this repeatedly steps
+    the cobra on from where the previous call left it rather than from where the
+    convergence ended.
 
     The move is sized from the tracker's estimate to the target through the motor map and
     divided by the tracker's gain: for a cobra calibrated by `makeTracker`, the estimate
@@ -340,17 +317,6 @@ def blindMoveToDots(cc, tracker, dotGlobalIdx, cmd=None, targetFraction=None,
     targetFraction : `float`, optional
         Depth every cobra is pushed to; `dotGeometry.BLIND_TARGET_FRACTION`, the dot
         centre, if None.
-    deltaFraction : `float`, optional
-        Step each cobra this much deeper than the tracker says it already is, instead of
-        aiming at a depth.  The flux scan sweeps this way, which keeps each cobra's depth
-        known individually rather than assuming they share one.  Like a push, a step stops
-        at `dotGeometry.DEPTH_CAP`: a cobra of push gain g from depth d goes no deeper
-        than about d + (0.9 - d) * g.
-    stillLit : `numpy.ndarray` of `bool`, optional
-        Per-cobra, over all cobras.  When given, only these are moved.  A sequence whose
-        job is to hide rather than to map the curve leaves a cobra alone once its flux
-        says it is behind the dot, so the ones already there stop accumulating open-loop
-        error while the rest catch up.
     requireHidden : `bool`
         Push only the dot cobras the camera has lost.  A cobra still in view is normally
         one whose ramp fell short, and sizing an open-loop move from an estimate already
@@ -366,11 +332,8 @@ def blindMoveToDots(cc, tracker, dotGlobalIdx, cmd=None, targetFraction=None,
     """
     detected = cc.cobraInfo['detected']
     hidden = dotGlobalIdx[~detected[dotGlobalIdx]] if requireHidden else dotGlobalIdx
-    if stillLit is not None:
-        hidden = hidden[stillLit[hidden]]
     if cmd is not None:
-        which = ('still lit' if stillLit is not None
-                 else 'hidden' if requireHidden else 'sent to a dot, seen or not')
+        which = 'hidden' if requireHidden else 'sent to a dot, seen or not'
         cmd.inform(f'text="blindMove: {len(hidden)}/{len(dotGlobalIdx)} dot cobras {which}"')
     if not len(hidden):
         return 0
@@ -379,18 +342,12 @@ def blindMoveToDots(cc, tracker, dotGlobalIdx, cmd=None, targetFraction=None,
     _, phiCenter, _, _, _, direction, halfDot = dotGeometry.computeDotAngles(
         cc, dotThetaOffset=dotThetaOffset)
 
-    if deltaFraction is not None:
-        tracker.lastPush = None
-        with np.errstate(invalid='ignore'):
-            atFraction = 0.5 + (tracker.phi - phiCenter) / (2 * direction * halfDot)
-        fractions = atFraction + deltaFraction
-    else:
-        depth = dotGeometry.BLIND_TARGET_FRACTION if targetFraction is None else targetFraction
-        fractions = np.full(nCobras, float(depth))
-        if cmd is not None and tracker.calibrated.any():
-            cmd.inform(f'text="blindMove: {int(tracker.calibrated[hidden].sum())}/{len(hidden)} '
-                       f'cobras aimed through the calibration, the others at gain '
-                       f'{dotState.DEFAULT_GAIN}"')
+    depth = dotGeometry.BLIND_TARGET_FRACTION if targetFraction is None else targetFraction
+    fractions = np.full(nCobras, float(depth))
+    if cmd is not None and tracker.calibrated.any():
+        cmd.inform(f'text="blindMove: {int(tracker.calibrated[hidden].sum())}/{len(hidden)} '
+                   f'cobras aimed through the calibration, the others at gain '
+                   f'{dotState.DEFAULT_GAIN}"')
     with np.errstate(invalid='ignore'):
         atGainOne = 0.5 + (tracker.phiAtGainOne - phiCenter) / (2 * direction * halfDot)
     phiTarget = dotGeometry.computePhiAtFraction(phiCenter, halfDot, direction, fractions)
@@ -445,16 +402,15 @@ def blindMoveToDots(cc, tracker, dotGlobalIdx, cmd=None, targetFraction=None,
                              np.asarray(phiSteps, dtype=int), phiFast=False)
         # Only now is the cobra where the estimate should say it is.
         tracker.applied(movable, phiSteps)
-    if deltaFraction is None:
-        # Where the steps sent would take each cobra at gain 1: with phiFrom, what the
-        # push was commanded, which is what its gain is measured against.
-        phiCommand = np.array([dotState.mapSpan(cc.calibModel, c, s, phiFrom[c])
-                               for c, s in zip(movable, phiSteps)], dtype=float)
-        tracker.lastPush = pd.DataFrame(dict(cobraIdx=movable, dotTarget=fractions[movable],
-                                             phiPushTarget=phiTarget[movable],
-                                             phiPushStart=phiFrom[movable],
-                                             phiPushCommand=phiCommand,
-                                             calibrated=tracker.calibrated[movable]))
+    # Where the steps sent would take each cobra at gain 1: with phiFrom, what the
+    # push was commanded, which is what its gain is measured against.
+    phiCommand = np.array([dotState.mapSpan(cc.calibModel, c, s, phiFrom[c])
+                           for c, s in zip(movable, phiSteps)], dtype=float)
+    tracker.lastPush = pd.DataFrame(dict(cobraIdx=movable, dotTarget=fractions[movable],
+                                         phiPushTarget=phiTarget[movable],
+                                         phiPushStart=phiFrom[movable],
+                                         phiPushCommand=phiCommand,
+                                         calibrated=tracker.calibrated[movable]))
 
     if cmd is not None:
         cmd.inform(f'text="blindMove: commanded {nCommanded}/{len(hidden)} '
@@ -462,86 +418,6 @@ def blindMoveToDots(cc, tracker, dotGlobalIdx, cmd=None, targetFraction=None,
                    f'{nImplausible} with an estimate outside the dot, '
                    f'{nCapped} capped within depths {dotGeometry.DEPTH_CAP} for gain 1)"')
     return nCommanded
-
-
-def litFromFlux(fluxDf, nCobras):
-    """Which cobras the last flat still saw light from.
-
-    A cobra with no flux row, or an unmeasurable one, is reported not lit.  The
-    alternative is to push a cobra nobody measured, which is how one ends up driven
-    through its dot and out the far side with nothing watching.
-
-    Parameters
-    ----------
-    fluxDf : `pandas.DataFrame`
-        Columns cobra_id and flux_ratio_norm, for one visit.
-    nCobras : `int`
-
-    Returns
-    -------
-    `numpy.ndarray` of `bool`, (nCobras,) or None
-        None when the flat produced no rows at all.  That is drp not writing, not a
-        hidden fleet, and the two must not read alike: the second is success and the
-        first, taken as success, ends the sequence with every cobra still lit.
-    """
-    if fluxDf is None or fluxDf.empty:
-        return None
-
-    lit = np.zeros(nCobras, dtype=bool)
-    cobraId = np.asarray(fluxDf.cobra_id, dtype=int)
-    flux = np.asarray(fluxDf.flux_ratio_norm, dtype=float)
-    inRange = (cobraId >= 1) & (cobraId <= nCobras)
-    with np.errstate(invalid='ignore'):
-        above = np.isfinite(flux) & (flux > HIDDEN_FLUX)
-    lit[cobraId[inRange & above] - 1] = True
-    return lit
-
-
-DEPTH_FILE = 'dot_depth.csv'
-
-
-def recordDepths(cc, tracker, dotGlobalIdx, visitId, cmd=None):
-    """Write where each dot cobra is, against the visit of the flat just taken.
-
-    dot_roach_flux supplies the flux of that flat; this supplies the depth it was
-    measured at, and the two join on (pfs_visit_id, cobra_id).  Nothing else can supply
-    it: the cobras no longer share one depth, so it cannot be reconstructed from the scan
-    parameters afterwards.
-
-    Called before stepping deeper, so the depth recorded is the one the flat saw.  An
-    off-by-one here shifts every curve by one scan step, which is the size of the effect
-    being measured.
-
-    Parameters
-    ----------
-    cc : `CobraCoach`
-    tracker : `dotState.DotTracker`
-    dotGlobalIdx : `numpy.ndarray` of `int`
-    visitId : `int`
-        Visit of the flat whose flux this depth belongs to.
-    cmd : optional
-    """
-    _, phiCenter, _, _, _, direction, halfDot = dotGeometry.computeDotAngles(cc)
-    path = pathlib.Path(cc.runManager.dataDir) / DEPTH_FILE
-
-    try:
-        new = not path.exists()
-        with open(path, 'a') as fh:
-            if new:
-                fh.write('pfs_visit_id,cobra_id,phi,fraction,variance,gain\n')
-            for cobraId in np.asarray(dotGlobalIdx, dtype=int):
-                phi = tracker.phi[cobraId]
-                if not np.isfinite(phi):
-                    continue
-                fraction = 0.5 + (phi - phiCenter[cobraId]) / (
-                    2 * direction[cobraId] * halfDot[cobraId])
-                fh.write(f'{int(visitId)},{cobraId + 1},{phi:.6f},{fraction:.5f},'
-                         f'{tracker.variance[cobraId]:.3e},{tracker.gain[cobraId]:.4f}\n')
-        if cmd is not None:
-            cmd.inform(f'text="dotDepth: visit {int(visitId)} recorded to {path.name}"')
-    except Exception as e:
-        if cmd is not None:
-            cmd.warn(f'text="dotDepth: could not record ({e}); the scan is not reducible"')
 
 
 BLIND_MOVE_TABLE = 'cobra_blind_move'
@@ -575,7 +451,7 @@ def rampResidual(db, visit, iteration, nCobras):
 
 
 def blindMoveRecords(cc, tracker, dotGlobalIdx, visit, db, positions, landingFraction, *,
-                     goHome, dataDir, theta, phiLandingCommand, calibId,
+                     initialFrame, dataDir, theta, phiLandingCommand, calibId,
                      approachFraction=dotGeometry.RAMP_APPROACH_FRACTION):
     """The landing and the push of every dot cobra, as rows of `BLIND_MOVE_TABLE`.
 
@@ -597,9 +473,8 @@ def blindMoveRecords(cc, tracker, dotGlobalIdx, visit, db, positions, landingFra
         returns them; read with cc.cobraInfo['detected'] of that frame.
     landingFraction : `float`
         Depth the ramp landed at.
-    goHome : `bool`
-        Whether the convergence started with a move home, which takes cobra_target
-        iteration 0.
+    initialFrame : `bool`
+        Whether cobra_target iteration 0 is a frame taken before any move.
     dataDir : `str`
         Run data directory of the convergence.
     theta : `numpy.ndarray` of `float`, (nCobras,)
@@ -648,9 +523,9 @@ def blindMoveRecords(cc, tracker, dotGlobalIdx, visit, db, positions, landingFra
         aimedBy[tracker.calibrated[idx]] = int(calibId)
 
     # The landing starts after move nIter - 2, which is cobra_target iteration nIter - 1
-    # when a move home took iteration 0.
+    # when a frame taken before any move is iteration 0.
     nIter = rows.shape[1]
-    residual = rampResidual(db, visit, nIter - 1 if goHome else nIter - 2, nCobras)
+    residual = rampResidual(db, visit, nIter - 1 if initialFrame else nIter - 2, nCobras)
 
     dotTarget = push.dotTarget.to_numpy(dtype=float)
     return pd.DataFrame(dict(

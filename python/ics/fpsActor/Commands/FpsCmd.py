@@ -22,7 +22,6 @@ from ics.cobraCharmer.cobraCoach import calculation
 from ics.cobraCharmer.cobraCoach import cobraCoach
 from ics.cobraCharmer.cobraCoach import engineer as eng
 from ics.cobraCharmer import homeReference as homeRef
-from ics.cobraCharmer import plateTransform as plateTf
 from ics.fpsActor import fpsFunction as fpstool
 from ics.fpsActor import fpsState
 from ics.fpsActor import najaVenator
@@ -38,9 +37,6 @@ from pfs.utils.pfsConfigUtils import tweakTargetPosition
 from pfs.utils.versions import collectVersions
 import ics.utils.cmd as cmdUtils
 from pfs.datamodel import TargetType
-
-# actorConfig['plateTransform'] overrides these, plus any of ics.cobraCharmer.plateTransform.FIT_KEYS
-PLATE_DEFAULTS = dict(record=True, apply=False, anchors=(), critical=())
 
 reload(vis)
 
@@ -63,8 +59,7 @@ class FpsCmd(object):
 
         self.tranMatrix = None
         # Position estimate for the dot cobras, carried from the convergence through
-        # every blind move that follows it.  None when no dot convergence has run, which
-        # is also what says no flux scan can be stepped.
+        # every blind move that follows it.  None when no dot convergence has run.
         self.dotTracker = None
         self.dotCobras = None
         # The conditions of the last dot convergence, as dotMove.blindMoveRecords takes them.
@@ -138,7 +133,6 @@ class FpsCmd(object):
             ('updateDotLoop', '<filename> [<stepsPerMove>] [@noMove]', self.updateDotLoop),
             ('testDotMove', '[<stepsPerMove>]', self.testDotMove),
             ('setDb', '[<host>] [<user>] [<port>] [<dbname>]', self.setDb),
-            ('moveToDotByFlux', '[@sweep] [<nRemaining>]', self.moveToDotByFlux)
         ]
 
         # Define typed command arguments for the above commands.
@@ -230,7 +224,6 @@ class FpsCmd(object):
         self._db = None
 
         self.xml = None
-        self.homeReference = None
 
         if self.actor.cc is not None:
             eng.setCobraCoach(self.actor.cc)
@@ -398,94 +391,6 @@ class FpsCmd(object):
 
         self.cc = cc
         eng.setCobraCoach(cc)
-        self.refreshHomeReference(cmd)
-
-    def refreshHomeReference(self, cmd):
-        """Read the latest validated home reference of the loaded model; warn when there is none or
-        when it is older than actorConfig['homeReference']['maxAgeDays'] (7 by default).
-
-        Returns
-        -------
-        `int` or `None`, the reference mcs_frame_id.
-        """
-        try:
-            if self.homeReference is None or self.homeReference.model is not self.cc.calibModel:
-                self.homeReference = homeRef.HomeReference(self.cc.calibModel)
-            frameId = self.homeReference.refresh(self.connectToDB(cmd))
-        except Exception as e:
-            cmd.warn(f'text="home reference not read: {e}"')
-            return None
-        name = self.homeReference.name
-        if frameId is None:
-            cmd.warn(f'text="no home reference for {name}"')
-            return None
-        try:
-            # taken_at is in the clock of the mcs host: the age is counted to the latest frame's
-            now = self.connectToDB(cmd).query_scalar('SELECT taken_at FROM mcs_exposure '
-                                                     'ORDER BY mcs_frame_id DESC LIMIT 1')
-            age = self.homeReference.age(pd.Timestamp(now))
-            tooOld = age > pd.Timedelta(days=self._homeReferenceConfig().get('maxAgeDays', 7.0))
-        except Exception as e:
-            cmd.warn(f'text="home reference of {name}: frame {frameId}, age not known: {e}"')
-            return frameId
-        report = cmd.warn if tooOld else cmd.inform
-        report(f'text="home reference of {name}: frame {frameId}, {age} old"')
-        return frameId
-
-    def _plateConfig(self):
-        config = dict(PLATE_DEFAULTS)
-        config.update(self.actor.actorConfig.get('plateTransform') or {})
-        return config
-
-    def setPlateCorrection(self, cmd, cobras):
-        """With actorConfig['plateTransform']['record'], fit the plate transform of the convergence from now on
-        against the current home reference (`ics.cobraCharmer.plateTransform.ConvergencePlate`); with its 'apply'
-        too, move the positions measured of `cobras` (bool per cobra) into the frame of the model's centres.
-        Never raises."""
-        self.clearPlateCorrection()
-        try:
-            self._setPlateCorrection(cmd, cobras)
-        except Exception as e:
-            self.clearPlateCorrection()
-            reason = str(e).replace('"', "'")
-            cmd.warn(f'text="no plate transform: {reason}"')
-
-    def _setPlateCorrection(self, cmd, cobras):
-        config = self._plateConfig()
-        if not config['record'] or not len(config['anchors']):
-            return
-        if self.homeReference is None or self.homeReference.frameId is None:
-            cmd.warn('text="no home reference: no plate transform"')
-            return
-        apply = bool(config['apply'])
-        self.cc.plateCorrection = plateTf.ConvergencePlate(
-            self.homeReference, config['anchors'], critical=config['critical'], cobras=cobras, apply=apply,
-            fit={k: config[k] for k in plateTf.FIT_KEYS if k in config})
-        what = f'applied to {int(cobras.sum())} cobras' if apply else 'recorded only'
-        cmd.inform(f'text="plate transform, home reference {self.homeReference.frameId}: {what}"')
-
-    def recordPlateTransform(self, cmd, visit):
-        """Write the convergence's plate transform (``plate_transform``); never raises."""
-        plate = self.cc.plateCorrection
-        if plate is None:
-            return
-        try:
-            row = plate.row(visit)
-            if row is None:
-                return
-            self.connectToDB(cmd).insert_kw('plate_transform', **row)
-            cmd.inform(f'text="plate transform of visit {visit}: {plate.source}'
-                       f'{"" if row["failure"] is None else "; last fit refused: " + row["failure"]}"')
-        except Exception as e:
-            reason = str(e).replace('"', "'")
-            cmd.warn(f'text="plate transform of visit {visit} not recorded: {reason}"')
-
-    def clearPlateCorrection(self):
-        """Positions as measured again."""
-        self.cc.plateCorrection = None
-
-    def _homeReferenceConfig(self):
-        return self.actor.actorConfig.get('homeReference') or {}
 
     def writeModel(self, cmd):
         """Save current model to XML file"""
@@ -1361,7 +1266,7 @@ class FpsCmd(object):
             run = self.dotRun
             records = dotMove.blindMoveRecords(self.cc, self.dotTracker, self.dotCobras, visit,
                                                db, positions, run['landingFraction'],
-                                               goHome=run['goHome'], dataDir=run['dataDir'],
+                                               initialFrame=run['initialFrame'], dataDir=run['dataDir'],
                                                theta=run['theta'],
                                                phiLandingCommand=run['phiLandingCommand'],
                                                calibId=run['calibId'],
@@ -1863,16 +1768,9 @@ class FpsCmd(object):
         # Invalidating previous pfsConfig.
         cmd.inform(f'pfsConfig=0x{pfsDesign.pfsDesignId:016x},{visit},inProgress')
 
-        # every cobra homed, both arms, theta to the side FIBER_REFERENCE is measured at, imaged: mcs may make
-        # the frame the home reference (actorConfig['homeReference']['enabled'])
-        fullHome = (self._homeReferenceConfig().get('enabled', False)
-                    and useMCS and not self.cc.trajectoryMode and not self.cc.simMode
-                    and thetaEnable and phiEnable and not thetaCCW
-                    and np.array_equal(np.sort(goodIdx), np.sort(self.cc.goodIdx)))
-
         try:
             diff = self.cc.moveToHome(goodCobra, thetaEnable=thetaEnable, phiEnable=phiEnable,
-                                      thetaCCW=thetaCCW, noMCS=noMCSexposure, homeReference=fullHome)
+                                  thetaCCW=thetaCCW, noMCS=noMCSexposure)
 
             if useMCS and thetaEnable and phiEnable and diff is not None:
                 self.logger.info(f'Averaged position offset compared with cobra center = {np.mean(diff)}')
@@ -1893,9 +1791,6 @@ class FpsCmd(object):
                 cmd.inform(f'text="Setting thetaAngle to the home position."')
 
             self.cc.setCurrentAngles(goodCobra, thetaAngles=self.atThetas[goodIdx], phiAngles=self.atPhis[goodIdx])
-
-            if fullHome and self.refreshHomeReference(cmd) != self.cc.frameNum:
-                cmd.warn(f'text="frame {self.cc.frameNum} is not the home reference: see mcs"')
 
         except Exception:
             convergenceFailed = True
@@ -1926,7 +1821,6 @@ class FpsCmd(object):
 
         self.cc.calibModel = pfiDesign.PFIDesign(pathlib.Path(self.xml))
         cmd.inform(f'text="Loading new XML file= {newXml}"')
-        self.refreshHomeReference(cmd)
 
         self.logger.info(f'Loading conversion matrix for {self.cc.frameNum}')
         frameNum = self.cc.frameNum
@@ -2282,7 +2176,56 @@ class FpsCmd(object):
                                                   versions=versions)
 
     def moveToPfsDesign(self, cmd):
-        """ Move cobras to a PFS design. """
+        """ Move cobras to a PFS design.
+
+        With actorConfig['moveToPfsDesign']['refreshHomeReference'], when every cobra is at home its first
+        frame becomes the home reference (`applyHomeReference`); the calibration models of mcs and fps are
+        returned to the XML frame at its end.
+        """
+        try:
+            self._moveToPfsDesign(cmd)
+        finally:
+            if self._refreshHomeReference():
+                self.resetHomeReference(cmd)
+
+    def _refreshHomeReference(self):
+        """actorConfig['moveToPfsDesign']['refreshHomeReference'], False by default."""
+        return (self.actor.actorConfig.get('moveToPfsDesign') or {}).get('refreshHomeReference', False)
+
+    def applyHomeReference(self, cmd, frameId):
+        """Make the frame `frameId` the home reference of mcs, then carry the calibration model of fps into its
+        frame; both stay in the XML frame when either cannot.
+
+        Returns
+        -------
+        `bool`, whether both were carried.
+        """
+        cmdVar = self.actor.cmdr.call(actor='mcs', cmdStr=f'homeReference refresh frameId={frameId}',
+                                      forUserCmd=cmd, timeLim=60)
+        if cmdVar.didFail:
+            cmd.warn(f'text="frame {frameId} not a home reference of mcs: converging in the XML frame"')
+            return False
+        try:
+            homeRef.carryModel(self.cc.calibModel, self.connectToDB(cmd), frameId)
+        except Exception as e:
+            reason = str(e).replace('"', "'")
+            cmd.warn(f'text="home reference {frameId} not applied: {reason}; converging in the XML frame"')
+            self.resetHomeReference(cmd)
+            return False
+        cmd.inform(f'text="converging in the frame of home reference {frameId}"')
+        return True
+
+    def resetHomeReference(self, cmd):
+        """Return the calibration models of fps and mcs to the XML frame."""
+        self.cc.calibModel.resetHomeReference()
+        alive = cmd.isAlive()
+        cmdVar = self.actor.cmdr.call(actor='mcs', cmdStr='homeReference reset', forUserCmd=cmd if alive else None,
+                                      timeLim=60)
+        if cmdVar.didFail:
+            (cmd if alive else self.actor.bcast).warn('text="mcs not returned to the XML frame: '
+                                                     'mcs homeReference reset"')
+
+    def _moveToPfsDesign(self, cmd):
         thetaMarginDeg = 15.0
 
         """
@@ -2300,7 +2243,6 @@ class FpsCmd(object):
         # sent to.  Claim it here rather than assume it.
         if not self.switchFMethod(cmd, 'target'):
             return
-        self.refreshHomeReference(cmd)
 
         start = time.time()
         convergenceFailed = False
@@ -2449,6 +2391,59 @@ class FpsCmd(object):
                      f'maxInvalidScienceTargets={maxInvalidScienceTargets}; design is out of spec"')
             return
 
+        # Nothing to command means the design is not one this command can act on -- every
+        # target type unaccepted, or every cobra masked.  Say so: the engineer API takes
+        # cobra ids, and an empty index array reaches numpy as float64 and raises
+        # "arrays used as indices must be of integer type" several frames down.
+        if not (converge | toBlackDot).any():
+            cmd.fail('text="no cobra to command: check the target types warned about above"')
+            return
+
+        # Drop any previous visit's scan state up front: if this convergence
+        # raises, measureBlindMove must not record against stale indices.
+        self.dotTracker = self.dotCobras = self.dotRun = None
+
+        # ── frame 0 ───────────────────────────────────────────────────────────
+        # With goHome or refreshHomeReference, a frame is taken before any move, after goHome homes the cobras
+        # to command.  When every cobra is at home it may become the home reference, in whose frame the targets
+        # are then converted to angles.
+        initialFrame = goHome or self._refreshHomeReference()
+        if goHome:
+            homeIdx = np.flatnonzero(converge | toBlackDot)
+            cmd.inform('text="Homing the cobras, no exposure."')
+            self.cc.moveToHome(self.cc.allCobras[homeIdx], thetaEnable=True, phiEnable=True, thetaCCW=False,
+                               noMCS=True)
+            thetaHome = targetValidation.thetaRange(self.cc.calibModel)
+            if self.atThetas is None:
+                self.atThetas = thetaHome.copy()
+            if self.atPhis is None:
+                self.atPhis = np.zeros(self.cc.nCobras)
+            self.atThetas[homeIdx] = thetaHome[homeIdx]
+            self.atPhis[homeIdx] = 0
+
+        # Check if we have atThetas and atPhis. If not, we cannot proceed.
+        if self.atThetas is None or self.atPhis is None:
+            cmd.fail('text="Cannot move to PfsDesign without cobra information.  Please use goHome option."')
+            return
+
+        # Getting a new directory for this operation by running PFI connection using cobraCoach.
+        # This operation will update dataDir for both PFI and camera.  So that we can keep information correctly.
+        self.cc.connect(False)
+
+        cobraTargetTable = najaVenator.CobraTargetTable(visit, iteration, self.cc.calibModel, designId,
+                                                        initialFrame=initialFrame)
+        initialPositions = None
+        if initialFrame:
+            cobraTargetTable.makeInitialTargetTable(self.cc.pfi.anglesToPositions(self.cc.allCobras, self.atThetas,
+                                                                                  self.atPhis), self.cc)
+            cobraTargetTable.writeTargetTable()
+            initialPositions = self.cc.exposeAndExtractPositions(dbMatch=True)
+            if self._refreshHomeReference():
+                if self.cc.atHome:
+                    self.applyHomeReference(cmd, self.cc.frameNum)
+                else:
+                    cmd.inform('text="cobras not all at home: converging in the XML frame"')
+
         thetaSolution, phiSolution, _ = self.cc.pfi.positionsToAngles(self.cc.allCobras, targets)
         thetas, phis = thetaSolution[:, 0], phiSolution[:, 0]
 
@@ -2510,14 +2505,6 @@ class FpsCmd(object):
         if len(dotGlobalIdx):
             pfsConfig.convergenceParams.update(dotLanding=dotLanding, dotTarget=dotTarget)
 
-        # Nothing to command means the design is not one this command can act on -- every
-        # target type unaccepted, or every cobra masked.  Say so: the engineer API takes
-        # cobra ids, and an empty index array reaches numpy as float64 and raises
-        # "arrays used as indices must be of integer type" several frames down.
-        if not commanded.any():
-            cmd.fail('text="no cobra to command: check the target types warned about above"')
-            return
-
         # Here we start to deal with target table
         cmd.inform(f'text="Handling the cobra target table."')
         self.cc.trajectoryMode = True
@@ -2527,32 +2514,13 @@ class FpsCmd(object):
 
         cmd.inform(f'text="Reset the current angles for cobra arms."')
         self.cc.trajectoryMode = False
-        thetaHome = targetValidation.thetaRange(self.cc.calibModel)
-
-        if goHome:
-            cmd.inform(f'text="Setting ThetaAngle = Home and phiAngle = 0."')
-            self.cc.setCurrentAngles(self.cc.allCobras, thetaAngles=thetaHome, phiAngles=0)
-
-            cobraTargetTable = najaVenator.CobraTargetTable(visit, iteration, self.cc.calibModel, designId, goHome=True)
-
-        else:
-            # Check if we have atThetas and atPhis. If not, we cannot proceed.
-            if self.atThetas is None or self.atPhis is None:
-                cmd.fail('text="Cannot move to PfsDesign without cobra information.  Please use goHome option."')
-                return
-
-            cmd.inform(f'text="Number of cobras = {len(commandedIdx)} '
-                       f'Number of angles = {len(self.atThetas[commandedIdx])}."')
-            self.cc.setCurrentAngles(self.cc.allCobras[commandedIdx],
-                                     thetaAngles=self.atThetas[commandedIdx],
-                                     phiAngles=self.atPhis[commandedIdx])
-
-            cobraTargetTable = najaVenator.CobraTargetTable(visit, iteration, self.cc.calibModel, designId,
-                                                            goHome=False)
-
-        # Getting a new directory for this operation by running PFI connection using cobraCoach.
-        # This operation will update dataDir for both PFI and camera.  So that we can keep information correctly.
-        self.cc.connect(False)
+        cmd.inform(f'text="Number of cobras = {len(commandedIdx)} '
+                   f'Number of angles = {len(self.atThetas[commandedIdx])}."')
+        self.cc.setCurrentAngles(self.cc.allCobras[commandedIdx],
+                                 thetaAngles=self.atThetas[commandedIdx],
+                                 phiAngles=self.atPhis[commandedIdx])
+        if initialPositions is not None:
+            self.cc.cobraInfo['position'][self.cc.visibleIdx] = initialPositions[self.cc.visibleIdx]
 
         # Saving information for book keeping. First, getting path name for saving data.
         dataPath = pathlib.Path(self.cc.runManager.dataDir)
@@ -2615,15 +2583,6 @@ class FpsCmd(object):
         # Invalidating previous pfsConfig.
         cmd.inform(f'pfsConfig=0x{pfsDesign.pfsDesignId:016x},{visit},inProgress')
 
-        # Drop any previous visit's scan state up front: if this convergence
-        # raises, moveToDotByFlux must not blind-move on stale indices.
-        self.dotTracker = self.dotCobras = self.dotRun = None
-
-        # the dots are fixed to the plate, the sky targets are in the frame the cobras are measured in
-        toDot = np.zeros(self.cc.nCobras, bool)
-        toDot[commandedIdx[commandedToDot]] = True
-        self.setPlateCorrection(cmd, cobras=toDot)
-
         try:
             if twoSteps:
                 moves = np.zeros((1, len(commandedIdx), iteration), dtype=eng.moveDtype)
@@ -2656,7 +2615,7 @@ class FpsCmd(object):
                 dataPath, atThetas, atPhis, moves[0, :, :2] = \
                     eng.moveThetaPhi(commandedIdx, commandedThetasVia, commandedPhisVia,
                                      relative=False, local=True, tolerance=tolerance,
-                                     tries=2, homed=goHome, newDir=False, thetaFast=False, phiFast=False,
+                                     tries=2, homed=False, newDir=False, thetaFast=False, phiFast=False,
                                      threshold=fastThreshold, thetaMargin=np.deg2rad(thetaMarginDeg),
                                      phiRamp=commandedPhiRamp[:2], thetaRamp=commandedThetaRamp[:2],
                                      unscaledPhi=commandedUnscaledPhi[:2])
@@ -2681,7 +2640,7 @@ class FpsCmd(object):
             else:
                 dataPath, atThetas, atPhis, moves = eng.moveThetaPhi(commandedIdx, commandedThetas, commandedPhis,
                                                                      relative=False, local=True, tolerance=tolerance,
-                                                                     tries=iteration, homed=goHome, newDir=False,
+                                                                     tries=iteration, homed=False, newDir=False,
                                                                      thetaFast=False, phiFast=False,
                                                                      threshold=fastThreshold,
                                                                      thetaMargin=np.deg2rad(thetaMarginDeg),
@@ -2705,7 +2664,7 @@ class FpsCmd(object):
                 # behind a real dot, and push every dot cobra rather than only the lost ones.
                 self.dotRun = dict(landingFraction=dotLanding, approachFraction=dotApproach,
                                    dotThetaOffset=dotThetaOffset,
-                                   goHome=goHome, dataDir=self.cc.runManager.dataDir,
+                                   initialFrame=initialFrame, dataDir=self.cc.runManager.dataDir,
                                    theta=thetaDot.copy(), phiLandingCommand=phiLandingCommand,
                                    calibId=dotCalibId)
                 self.dotTracker, self.dotCobras = dotMove.makeTracker(
@@ -2735,8 +2694,6 @@ class FpsCmd(object):
             raise
 
         finally:
-            self.recordPlateTransform(cmd, visit)
-            self.clearPlateCorrection()
             pfsConfig.convergenceParams['elapsedTime'] = round(time.time() - start, 3)
             self._finalizeWriteIngestPfsConfig(pfsConfig, cmd=cmd,
                                                convergenceFailed=convergenceFailed,
@@ -2786,82 +2743,6 @@ class FpsCmd(object):
         return maxIteration
 
         cmd.finish('text="cobraMoveAngles completed"')
-
-    def moveToDotByFlux(self, cmd):
-        """Open-loop scan of dot cobras across the black dot for flat-field flux mapping.
-
-        Called iteratively by iic, one SPS flat between each call.  moveToPfsDesign hands off
-        ``self.dotTracker`` (where every dot cobra is estimated to be).  Each call records
-        the latest SPS flux, then calls blindMoveToDots to
-        walk every *hidden* dot cobra one ``dFraction`` (0.05) deeper across the dot — bounded,
-        motor-calibrated (fitPhiSpeed), phiFast=False (slow map), pure-FPGA moveSteps, no MCS.  Never
-        reverses, and stops at `dotGeometry.DEPTH_CAP` for gain 1, which a cobra of push gain
-        g below 1 reaches before the dot centre if it started shallower than about
-        (0.5 - 0.9 g) / (1 - g); the flux-vs-depth minimum (dot centre) is analysed offline.
-
-        Command keyword
-        ---------------
-        nRemaining : int (default 1)
-            Remaining calls including this one.  Pass 0 for the final call: record flux,
-            take no step, release the state.
-        """
-        from pfs.utils.database import opdb
-        from ics.fpsActor.utils import dotGeometry
-
-        cmdKeys = cmd.cmd.keywords
-        nRemaining = cmdKeys['nRemaining'].values[0] if 'nRemaining' in cmdKeys else 1
-        # A scan steps the whole fleet so the obscuration curve is sampled at every
-        # depth; a sequence that only has to hide steps whichever cobras the flux says
-        # are still lit, and leaves the rest where they are.
-        sweep = 'sweep' in cmdKeys
-
-        if self.dotTracker is None:
-            cmd.fail('text="moveToDotByFlux: no dot-scan state - run moveToPfsDesign on a '
-                     'BLACKSPOT (dot) design first"')
-            return
-
-        spsVisit = None
-        stillLit = None
-        try:
-            db = opdb.OpDB()
-            spsVisit = int(db.query_scalar('SELECT MAX(pfs_visit_id) FROM sps_visit'))
-            # flux_ratio_norm is the hide ratio corrected by the lamp factor, which is
-            # the column the scan is reduced on; a zero count means it is arriving
-            # unwritten, not that the cobras were not measured.
-            fluxDf = db.query_dataframe(
-                f'SELECT cobra_id, flux_ratio_norm FROM dot_roach_flux '
-                f'WHERE pfs_visit_id = {spsVisit}')
-            nFlux = 0 if fluxDf.empty else int(np.isfinite(fluxDf.flux_ratio_norm.to_numpy()).sum())
-            cmd.inform(f'text="dotScan flat: spsVisit={spsVisit} nFlux={nFlux}"')
-            if not sweep:
-                stillLit = dotMove.litFromFlux(fluxDf, len(self.cc.allCobras))
-                cmd.inform(f'text="dotScan: {int(stillLit.sum())} cobras above '
-                           f'{dotMove.HIDDEN_FLUX} residual flux"')
-        except Exception as e:
-            cmd.warn(f'text="dotScan: flux read failed ({e}); continuing scan"')
-
-        # Where the cobras were for the flat just read, before anything moves them on.
-        if spsVisit is None:
-            cmd.warn('text="dotScan: no visit for this flat, so its depth is not '
-                     'recorded and it cannot be reduced"')
-        else:
-            dotMove.recordDepths(self.cc, self.dotTracker, self.dotCobras, spsVisit,
-                                 cmd=cmd)
-
-        # Without flux there is nothing to select on, so a hiding sequence has to stop
-        # rather than step blind on every cobra including the ones already in place.
-        if not sweep and stillLit is None:
-            cmd.warn('text="dotScan: no flux to select on; not stepping"')
-        elif nRemaining > 0:
-            dotMove.blindMoveToDots(self.cc, self.dotTracker, self.dotCobras, cmd=cmd,
-                                    deltaFraction=dotMove.SCAN_STEP_FRACTION,
-                                    stillLit=stillLit)
-
-        if nRemaining == 0:
-            # release for the next dotRoach sequence
-            self.dotTracker = self.dotCobras = self.dotRun = None
-
-        cmd.finish('text="moveToDotByFlux done"')
 
     def loadDotScales(self, cmd):
         """Load step scaling just for the dot traversal loop. """

@@ -202,10 +202,7 @@ class DotTracker:
     """Best estimate of where each cobra is, carried across commands.
 
     Built from the convergence, advanced by every move commanded afterwards, corrected by
-    every measurement that arrives.  One blind move at the end of a convergence and ten
-    successive ones during a flux scan are the same operation against the same state,
-    which is what lets the scan account for the steps it has already sent instead of
-    assuming each of them landed.
+    every measurement that arrives.
 
     Every array is indexed by global cobra id and NaN where the cobra was never seen.
     `calibrated` says which cobras move with a measured gain rather than `DEFAULT_GAIN`.

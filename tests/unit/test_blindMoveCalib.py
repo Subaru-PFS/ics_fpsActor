@@ -107,14 +107,6 @@ def test_pushRecordsWhereItWasSizedFrom(monkeypatch):
     assert any('1/2 cobras aimed' in text for text in informs)
 
 
-def test_fluxStepRecordsNoPush(monkeypatch):
-    nCobras, dotIdx = 6, np.array([1, 4])
-    patchGeometry(monkeypatch, nCobras)
-    t = tracker(nCobras)
-    dotMove.blindMoveToDots(fakeCc(nCobras), t, dotIdx, deltaFraction=0.05, requireHidden=False)
-    assert t.lastPush is None
-
-
 def test_defaultDepthIsTheDotCentre(monkeypatch):
     nCobras, dotIdx = 6, np.array([1, 4])
     patchGeometry(monkeypatch, nCobras)
@@ -477,7 +469,7 @@ def test_recordsCarryTheCommands(monkeypatch):
     t.lastPush = pd.DataFrame(dict(cobraIdx=[1], dotTarget=[0.5], phiPushTarget=[0.45],
                                    phiPushStart=[0.2], phiPushCommand=[0.6], calibrated=[True]))
     rec = dotMove.blindMoveRecords(fakeCc(nCobras), t, dotIdx, 9, None, np.zeros(nCobras, complex), 0.2,
-                                   goHome=False, dataDir=None, theta=np.zeros(nCobras),
+                                   initialFrame=False, dataDir=None, theta=np.zeros(nCobras),
                                    phiLandingCommand=np.linspace(0, 0.5, nCobras), calibId=7)
     assert rec.phi_landing_command.tolist() == [0.1, 0.4]
     assert rec.phi_push_start.tolist()[0] == 0.2 and rec.phi_push_command.tolist()[0] == 0.6
